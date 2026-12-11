@@ -37,6 +37,8 @@ import com.ketangpai.checkin.iosColors
 @Composable
 internal fun AccountsScreen(
     accounts: List<LocalAccount>,
+    semesterLabel: String,
+    onPickSemester: () -> Unit,
     onAdd: () -> Unit,
     onUpdate: (String, LocalAccount) -> Unit,
     onDelete: (String) -> Unit,
@@ -84,6 +86,18 @@ internal fun AccountsScreen(
         }
 
         if (accounts.isNotEmpty()) {
+            item { IosSectionHeader("课程学期") }
+            item {
+                IosGroup {
+                    IosRow(
+                        title = "当前学期",
+                        subtitle = semesterLabel,
+                        showChevron = true,
+                        showDivider = false,
+                        onClick = onPickSemester,
+                    )
+                }
+            }
             item {
                 Text(
                     "点开账号可以逐门关闭课程。签到本身不要求账号选了那门课，关闭课程只影响待签到列表里能不能发现它。",

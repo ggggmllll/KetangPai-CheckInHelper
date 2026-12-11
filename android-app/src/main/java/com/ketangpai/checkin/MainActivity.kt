@@ -44,6 +44,7 @@ import com.ketangpai.checkin.ui.IosToastState
 import com.ketangpai.checkin.ui.IosToolbar
 import com.ketangpai.checkin.ui.PendingScreen
 import com.ketangpai.checkin.ui.PlacesScreen
+import com.ketangpai.checkin.ui.SemesterSheet
 import com.ketangpai.checkin.ui.SettingsSheet
 import com.ketangpai.checkin.ui.UpdatePasswordDialog
 import kotlinx.coroutines.delay
@@ -72,6 +73,22 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        // isFinishing 才是用户真的退出（返回键或结束任务）；旋转、切换深色等重建不算，
+        // 切到后台更不会走到这里。退出后清掉一次性标记，下次进来重新自动刷新。
+        if (isFinishing) EntryRefreshGate.done = false
+        super.onDestroy()
+    }
+}
+
+/**
+ * 区分「进入应用」和「从后台切回」：本进程内只在进入应用时自动刷新一次。
+ * 课堂派对同一账号 10 分钟内只给 5 次登录机会，账号一多，每次切后台再回来都
+ * 全量刷新，很快就把额度烧完、逼得用户干等十分钟。
+ */
+private object EntryRefreshGate {
+    var done = false
 }
 
 internal enum class Page(val label: String) {
@@ -108,6 +125,12 @@ private fun CheckInApp(
     var autoSignOnScan by remember { mutableStateOf(appSettings.autoSignOnScan) }
     // 只记 id，账号信息变化后仍能取到最新的一份。
     var passwordTargetId by rememberSaveable { mutableStateOf("") }
+    // 手选的课程学期；null = 自动（按当前日期挑学期）。
+    var semester by remember { mutableStateOf(appSettings.semester) }
+    var semesterSheet by remember { mutableStateOf(false) }
+    var semesterOptions by remember { mutableStateOf(emptyList<CourseSemester>()) }
+    var semesterLoading by remember { mutableStateOf(false) }
+    var semesterError by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
         if (storeCorrupted) toast.show("本机账号数据无法解密，可能是系统密钥已重置，请重新添加账号")
@@ -117,7 +140,7 @@ private fun CheckInApp(
         if (accounts.isEmpty() || busy) return
         busy = true
         try {
-            val snapshot = repository.poll(accounts.toList(), syncCourses)
+            val snapshot = repository.poll(accounts.toList(), semester, syncCourses)
             accounts.clear(); accounts.addAll(snapshot.accounts)
             if (snapshot.errors.isEmpty()) {
                 pending.clear(); pending.addAll(snapshot.attendances)
@@ -151,15 +174,22 @@ private fun CheckInApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(active) {
-        if (active) {
-            // 没有待签到、也没有出错时放慢节奏；一旦有待签到就回到 15 秒，
-            // 避免空转时每 15 秒把每个账号的每门课都问一遍。
-            while (true) {
-                try { refresh() } catch (e: Exception) { pollErrors = listOf(e.message ?: "刷新失败") }
-                val idle = pending.isEmpty() && pollErrors.isEmpty()
-                delay(if (idle) 60_000 else 15_000)
-            }
+        if (!active) return@LaunchedEffect
+        // 先等满一个轮询间隔再查：从后台切回前台不再立刻全量刷新。
+        // 「进入应用」的那一次刷新交给下面的入口逻辑单独负责。
+        // 没有待签到、也没有出错时放慢节奏；一旦有待签到就回到 15 秒，
+        // 避免空转时每 15 秒把每个账号的每门课都问一遍。
+        while (true) {
+            delay(if (pending.isEmpty() && pollErrors.isEmpty()) 60_000 else 15_000)
+            try { refresh() } catch (e: Exception) { pollErrors = listOf(e.message ?: "刷新失败") }
         }
+    }
+    LaunchedEffect(Unit) {
+        // 只在冷启动或退出后重进时自动刷新一次；进程内的重建、从后台切回都不算，
+        // 免得把课堂派每账号 10 分钟 5 次的登录额度耗在无谓的刷新上。
+        if (EntryRefreshGate.done) return@LaunchedEffect
+        EntryRefreshGate.done = true
+        try { refresh() } catch (e: Exception) { pollErrors = listOf(e.message ?: "刷新失败") }
     }
 
     fun recordHistory(item: DirectHistory) {
@@ -176,6 +206,46 @@ private fun CheckInApp(
     fun runTask(block: suspend () -> Unit) {
         scope.launch {
             try { block() } catch (e: Exception) { toast.show(e.message ?: "操作失败") }
+        }
+    }
+
+    /** 打开学期选择：首次打开时借一个可用账号读一次学期列表，之后复用这份缓存。 */
+    fun openSemesterSheet() {
+        semesterSheet = true
+        if (semesterLoading || semesterOptions.isNotEmpty()) return
+        semesterLoading = true
+        semesterError = ""
+        scope.launch {
+            try {
+                val account = accounts.firstOrNull { it.enabled && it.token.isNotBlank() }
+                    ?: accounts.firstOrNull { it.enabled }
+                    ?: throw KtpError("请先在账号页添加并启用一个账号")
+                val (renewed, list) = repository.semesters(account)
+                if (renewed.token != account.token) updateAccount(account.id, renewed)
+                semesterOptions = list
+            } catch (e: Exception) {
+                semesterError = e.message ?: "读取学期列表失败"
+            } finally {
+                semesterLoading = false
+            }
+        }
+    }
+
+    /** 切换学期：按所选学期重新同步每个账号的课程，再查一轮考勤；null 表示「自动」。 */
+    fun applySemester(choice: CourseSemester?) {
+        semesterSheet = false
+        if (semester?.key == choice?.key) return
+        semester = choice
+        appSettings.semester = choice
+        if (accounts.isEmpty()) return
+        runTask {
+            val (updated, errors) = repository.resyncCourses(accounts.toList(), choice)
+            accounts.clear(); accounts.addAll(updated); store.save(accounts)
+            // 旧学期的待签到已经不适用，先清空再按新学期查一遍。
+            pending.clear(); store.saveSnapshot(pending.toList(), lastRefresh)
+            refresh(false)
+            val label = choice?.label ?: "自动学期"
+            toast.show(if (errors.isEmpty()) "已切换到 $label" else "已切换到 $label，${errors.size} 个账号同步失败")
         }
     }
 
@@ -216,6 +286,8 @@ private fun CheckInApp(
                 Page.HOME -> HomeScreen(accounts, pending, pollErrors, lastRefresh, onOpen = { page = it }, onRefresh = { runTask { refresh(true) } })
                 Page.ACCOUNTS -> AccountsScreen(
                     accounts,
+                    semesterLabel = semester?.label ?: "自动（按当前日期）",
+                    onPickSemester = ::openSemesterSheet,
                     onAdd = { addAccount = true },
                     onUpdate = ::updateAccount,
                     onDelete = { id ->
@@ -264,7 +336,7 @@ private fun CheckInApp(
         addAccount = false
         runTask {
             if (accounts.any { it.email.equals(email.trim(), ignoreCase = true) }) throw KtpError("该账号已在本机")
-            val account = repository.addAccount(email, password)
+            val account = repository.addAccount(email, password, semester)
             accounts.add(account); store.save(accounts)
             toast.show("${account.email} 已添加并同步 ${account.courses.size} 门课程")
             refresh(false)
@@ -290,11 +362,20 @@ private fun CheckInApp(
             onDismiss = { passwordTargetId = "" },
             onSave = { password ->
                 passwordTargetId = ""
+                // 只把新密码和空 token 落到本机，不再顺手全量刷新一遍：
+                // 下一轮轮询自然会用新密码登录，账号多时也不会平白多烧一轮登录额度。
                 updateAccount(target.id, target.copy(password = password, token = ""))
-                runTask { refresh(true) }
             },
         )
     }
+    if (semesterSheet) SemesterSheet(
+        current = semester,
+        options = semesterOptions,
+        loading = semesterLoading,
+        error = semesterError,
+        onSelect = { choice -> applySemester(choice) },
+        onDismiss = { semesterSheet = false },
+    )
     if (scanner) QrScanner(
         onClose = { scanner = false },
         onResult = { value ->
