@@ -4,37 +4,17 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AccountCircle
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Contrast
-import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.LocationOn
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -46,9 +26,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -58,45 +37,74 @@ import com.ketangpai.checkin.ui.AddAccountDialog
 import com.ketangpai.checkin.ui.AddPlaceDialog
 import com.ketangpai.checkin.ui.HistoryScreen
 import com.ketangpai.checkin.ui.HomeScreen
+import com.ketangpai.checkin.ui.IosBarButton
+import com.ketangpai.checkin.ui.IosTabBar
+import com.ketangpai.checkin.ui.IosToast
+import com.ketangpai.checkin.ui.IosToastState
+import com.ketangpai.checkin.ui.IosToolbar
 import com.ketangpai.checkin.ui.PendingScreen
 import com.ketangpai.checkin.ui.PlacesScreen
+import com.ketangpai.checkin.ui.SemesterSheet
+import com.ketangpai.checkin.ui.SettingsSheet
+import com.ketangpai.checkin.ui.UpdatePasswordDialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 内容要铺到系统栏和输入法后面，insets 交给 Compose 消费，
+        // 底部表单才能跟着键盘一起上移。必须在 super.onCreate 之前调用。
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         val store = LocalAccountStore(this)
         val repository = DirectRepository()
         val themePreference = ThemePreference(this)
+        val appSettings = AppSettings(this)
         setContent {
             var themeMode by remember { mutableStateOf(themePreference.mode) }
             CheckInTheme(themeMode) {
                 CheckInApp(
                     store = store,
                     repository = repository,
+                    appSettings = appSettings,
                     themeMode = themeMode,
                     onThemeModeChange = { mode -> themePreference.mode = mode; themeMode = mode },
                 )
             }
         }
     }
+
+    override fun onDestroy() {
+        // isFinishing 才是用户真的退出（返回键或结束任务）；旋转、切换深色等重建不算，
+        // 切到后台更不会走到这里。退出后清掉一次性标记，下次进来重新自动刷新。
+        if (isFinishing) EntryRefreshGate.done = false
+        super.onDestroy()
+    }
+}
+
+/**
+ * 区分「进入应用」和「从后台切回」：本进程内只在进入应用时自动刷新一次。
+ * 课堂派对同一账号 10 分钟内只给 5 次登录机会，账号一多，每次切后台再回来都
+ * 全量刷新，很快就把额度烧完、逼得用户干等十分钟。
+ */
+private object EntryRefreshGate {
+    var done = false
 }
 
 internal enum class Page(val label: String) {
-    HOME("首页"), ACCOUNTS("账号"), PENDING("待签到"), PLACES("地点"), HISTORY("记录")
+    HOME("首页"), PENDING("待签到"), ACCOUNTS("账号"), PLACES("地点"), HISTORY("记录")
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CheckInApp(
     store: LocalAccountStore,
     repository: DirectRepository,
+    appSettings: AppSettings,
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val snack = remember { SnackbarHostState() }
+    val toast = remember { IosToastState() }
     val accounts = remember { mutableStateListOf<LocalAccount>().apply { addAll(store.accounts()) } }
     // 读完账号池立刻取本次读取的结果，避免被后面的读取覆盖。
     val storeCorrupted = remember { store.readCorrupted }
@@ -113,17 +121,26 @@ private fun CheckInApp(
     var qrValue by rememberSaveable { mutableStateOf("") }
     var lastRefresh by remember { mutableStateOf(cachedSnapshot.second) }
     var pollErrors by remember { mutableStateOf(emptyList<String>()) }
-    var themeMenu by remember { mutableStateOf(false) }
+    var settingsOpen by rememberSaveable { mutableStateOf(false) }
+    var autoSignOnScan by remember { mutableStateOf(appSettings.autoSignOnScan) }
+    // 只记 id，账号信息变化后仍能取到最新的一份。
+    var passwordTargetId by rememberSaveable { mutableStateOf("") }
+    // 手选的课程学期；null = 自动（按当前日期挑学期）。
+    var semester by remember { mutableStateOf(appSettings.semester) }
+    var semesterSheet by remember { mutableStateOf(false) }
+    var semesterOptions by remember { mutableStateOf(emptyList<CourseSemester>()) }
+    var semesterLoading by remember { mutableStateOf(false) }
+    var semesterError by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        if (storeCorrupted) snack.showSnackbar("本机账号数据无法解密，可能是系统密钥已重置，请重新添加账号")
+        if (storeCorrupted) toast.show("本机账号数据无法解密，可能是系统密钥已重置，请重新添加账号")
     }
 
     suspend fun refresh(syncCourses: Boolean = false) {
         if (accounts.isEmpty() || busy) return
         busy = true
         try {
-            val snapshot = repository.poll(accounts.toList(), syncCourses)
+            val snapshot = repository.poll(accounts.toList(), semester, syncCourses)
             accounts.clear(); accounts.addAll(snapshot.accounts)
             if (snapshot.errors.isEmpty()) {
                 pending.clear(); pending.addAll(snapshot.attendances)
@@ -157,15 +174,22 @@ private fun CheckInApp(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     LaunchedEffect(active) {
-        if (active) {
-            // 没有待签到、也没有出错时放慢节奏；一旦有待签到就回到 15 秒，
-            // 避免空转时每 15 秒把每个账号的每门课都问一遍。
-            while (true) {
-                try { refresh() } catch (e: Exception) { pollErrors = listOf(e.message ?: "刷新失败") }
-                val idle = pending.isEmpty() && pollErrors.isEmpty()
-                delay(if (idle) 60_000 else 15_000)
-            }
+        if (!active) return@LaunchedEffect
+        // 先等满一个轮询间隔再查：从后台切回前台不再立刻全量刷新。
+        // 「进入应用」的那一次刷新交给下面的入口逻辑单独负责。
+        // 没有待签到、也没有出错时放慢节奏；一旦有待签到就回到 15 秒，
+        // 避免空转时每 15 秒把每个账号的每门课都问一遍。
+        while (true) {
+            delay(if (pending.isEmpty() && pollErrors.isEmpty()) 60_000 else 15_000)
+            try { refresh() } catch (e: Exception) { pollErrors = listOf(e.message ?: "刷新失败") }
         }
+    }
+    LaunchedEffect(Unit) {
+        // 只在冷启动或退出后重进时自动刷新一次；进程内的重建、从后台切回都不算，
+        // 免得把课堂派每账号 10 分钟 5 次的登录额度耗在无谓的刷新上。
+        if (EntryRefreshGate.done) return@LaunchedEffect
+        EntryRefreshGate.done = true
+        try { refresh() } catch (e: Exception) { pollErrors = listOf(e.message ?: "刷新失败") }
     }
 
     fun recordHistory(item: DirectHistory) {
@@ -181,65 +205,89 @@ private fun CheckInApp(
 
     fun runTask(block: suspend () -> Unit) {
         scope.launch {
-            try { block() } catch (e: Exception) { snack.showSnackbar(e.message ?: "操作失败") }
+            try { block() } catch (e: Exception) { toast.show(e.message ?: "操作失败") }
         }
     }
 
-    val title = when (page) {
-        Page.HOME -> "课堂派签到助手"
-        Page.ACCOUNTS -> "本机账号池"
-        Page.PENDING -> "待签到考勤"
-        Page.PLACES -> "GPS 地点"
-        Page.HISTORY -> "本机签到记录"
+    /** 打开学期选择：首次打开时借一个可用账号读一次学期列表，之后复用这份缓存。 */
+    fun openSemesterSheet() {
+        semesterSheet = true
+        if (semesterLoading || semesterOptions.isNotEmpty()) return
+        semesterLoading = true
+        semesterError = ""
+        scope.launch {
+            try {
+                val account = accounts.firstOrNull { it.enabled && it.token.isNotBlank() }
+                    ?: accounts.firstOrNull { it.enabled }
+                    ?: throw KtpError("请先在账号页添加并启用一个账号")
+                val (renewed, list) = repository.semesters(account)
+                if (renewed.token != account.token) updateAccount(account.id, renewed)
+                semesterOptions = list
+            } catch (e: Exception) {
+                semesterError = e.message ?: "读取学期列表失败"
+            } finally {
+                semesterLoading = false
+            }
+        }
+    }
+
+    /** 切换学期：按所选学期重新同步每个账号的课程，再查一轮考勤；null 表示「自动」。 */
+    fun applySemester(choice: CourseSemester?) {
+        semesterSheet = false
+        if (semester?.key == choice?.key) return
+        semester = choice
+        appSettings.semester = choice
+        if (accounts.isEmpty()) return
+        runTask {
+            val (updated, errors) = repository.resyncCourses(accounts.toList(), choice)
+            accounts.clear(); accounts.addAll(updated); store.save(accounts)
+            // 旧学期的待签到已经不适用，先清空再按新学期查一遍。
+            pending.clear(); store.saveSnapshot(pending.toList(), lastRefresh)
+            refresh(false)
+            val label = choice?.label ?: "自动学期"
+            toast.show(if (errors.isEmpty()) "已切换到 $label" else "已切换到 $label，${errors.size} 个账号同步失败")
+        }
+    }
+
+    /** 解析二维码链接并提交给指定账号；扫码自动签到与手动提交共用这条路。 */
+    suspend fun submitQr(value: String, targetIds: Set<String>) {
+        val uri = Uri.parse(value.trim())
+        val courseId = uri.getQueryParameter("courseid").orEmpty()
+        val ticket = uri.getQueryParameter("ticketid").orEmpty()
+        val sign = uri.getQueryParameter("sign").orEmpty()
+        val expire = uri.getQueryParameter("expire").orEmpty()
+        if (courseId.isBlank() || ticket.isBlank() || sign.isBlank() || expire.isBlank()) {
+            throw KtpError("二维码缺少 courseid、ticketid、expire 或 sign 参数")
+        }
+        val (updated, result) = repository.signQr(accounts.toList(), targetIds, courseId, ticket, expire, sign)
+        accounts.clear(); accounts.addAll(updated); recordHistory(result); store.save(accounts)
+        qrValue = ""; toast.show(resultMessage(result)); refresh(false)
     }
 
     Scaffold(
-        contentWindowInsets = WindowInsets.navigationBars,
-        snackbarHost = { SnackbarHost(snack) },
+        containerColor = iosColors.groupedBackground,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
-            TopAppBar(
-                title = { Text(title, fontWeight = FontWeight.SemiBold) },
-                actions = {
-                    if (busy) CircularProgressIndicator(Modifier.padding(12.dp).size(22.dp), strokeWidth = 2.dp)
-                    else IconButton(onClick = { runTask { refresh(true) } }) { Icon(Icons.Default.Refresh, "立即刷新") }
-                    Box {
-                        IconButton(onClick = { themeMenu = true }) {
-                            Icon(themeMode.icon(), contentDescription = "外观主题")
-                        }
-                        DropdownMenu(expanded = themeMenu, onDismissRequest = { themeMenu = false }) {
-                            ThemeMode.entries.forEach { candidate ->
-                                DropdownMenuItem(
-                                    text = { Text(candidate.label) },
-                                    leadingIcon = { Icon(candidate.icon(), null) },
-                                    trailingIcon = { if (candidate == themeMode) Icon(Icons.Default.Check, "已选择") },
-                                    onClick = { themeMenu = false; onThemeModeChange(candidate) },
-                                )
-                            }
-                        }
+            IosToolbar {
+                if (busy) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = iosColors.secondaryLabel)
                     }
-                },
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                Page.entries.forEach { destination ->
-                    val icon = when (destination) {
-                        Page.HOME -> Icons.Default.Home
-                        Page.ACCOUNTS -> Icons.Default.AccountCircle
-                        Page.PENDING -> Icons.Default.CheckCircle
-                        Page.PLACES -> Icons.Default.LocationOn
-                        Page.HISTORY -> Icons.Default.History
-                    }
-                    NavigationBarItem(page == destination, { page = destination }, icon = { Icon(icon, null) }, label = { Text(destination.label) })
+                } else {
+                    IosBarButton(Icons.Outlined.Refresh, "立即刷新", onClick = { runTask { refresh(true) } })
                 }
+                IosBarButton(Icons.Outlined.Settings, "设置", onClick = { settingsOpen = true })
             }
         },
+        bottomBar = { IosTabBar(page) { page = it } },
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
+        Box(Modifier.fillMaxSize().padding(padding)) {
             when (page) {
                 Page.HOME -> HomeScreen(accounts, pending, pollErrors, lastRefresh, onOpen = { page = it }, onRefresh = { runTask { refresh(true) } })
                 Page.ACCOUNTS -> AccountsScreen(
                     accounts,
+                    semesterLabel = semester?.label ?: "自动（按当前日期）",
+                    onPickSemester = ::openSemesterSheet,
                     onAdd = { addAccount = true },
                     onUpdate = ::updateAccount,
                     onDelete = { id ->
@@ -248,6 +296,7 @@ private fun CheckInApp(
                         pending.clear(); pending.addAll(filtered); store.saveSnapshot(pending, lastRefresh)
                     },
                     onSync = { runTask { refresh(true) } },
+                    onChangePassword = { account -> passwordTargetId = account.id },
                 )
                 Page.PENDING -> PendingScreen(
                     accounts, pending, places, pollErrors, lastRefresh, qrValue,
@@ -269,19 +318,9 @@ private fun CheckInApp(
                         }
                         val (updated, result) = repository.signAttendance(latestAccounts, request.copy(code = code))
                         accounts.clear(); accounts.addAll(updated); recordHistory(result); store.save(accounts)
-                        snack.showSnackbar(resultMessage(result)); refresh(false)
+                        toast.show(resultMessage(result)); refresh(false)
                     } },
-                    onQrSign = { value, targetIds -> runTask {
-                        val uri = Uri.parse(value.trim())
-                        val courseId = uri.getQueryParameter("courseid").orEmpty()
-                        val ticket = uri.getQueryParameter("ticketid").orEmpty()
-                        val sign = uri.getQueryParameter("sign").orEmpty()
-                        val expire = uri.getQueryParameter("expire").orEmpty()
-                        if (courseId.isBlank() || ticket.isBlank() || sign.isBlank() || expire.isBlank()) throw KtpError("二维码缺少 courseid、ticketid、expire 或 sign 参数")
-                        val (updated, result) = repository.signQr(accounts.toList(), targetIds, courseId, ticket, expire, sign)
-                        accounts.clear(); accounts.addAll(updated); recordHistory(result); store.save(accounts)
-                        qrValue = ""; snack.showSnackbar(resultMessage(result)); refresh(false)
-                    } },
+                    onQrSign = { value, targetIds -> runTask { submitQr(value, targetIds) } },
                 )
                 Page.PLACES -> PlacesScreen(places, onAdd = { addPlace = true }, onDelete = { id ->
                     places.removeAll { it.id == id }
@@ -289,6 +328,7 @@ private fun CheckInApp(
                 })
                 Page.HISTORY -> HistoryScreen(history)
             }
+            IosToast(toast, Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 24.dp, end = 24.dp))
         }
     }
 
@@ -296,9 +336,9 @@ private fun CheckInApp(
         addAccount = false
         runTask {
             if (accounts.any { it.email.equals(email.trim(), ignoreCase = true) }) throw KtpError("该账号已在本机")
-            val account = repository.addAccount(email, password)
+            val account = repository.addAccount(email, password, semester)
             accounts.add(account); store.save(accounts)
-            snack.showSnackbar("${account.email} 已添加并同步 ${account.courses.size} 门课程")
+            toast.show("${account.email} 已添加并同步 ${account.courses.size} 门课程")
             refresh(false)
         }
     })
@@ -306,29 +346,62 @@ private fun CheckInApp(
         val lat = latitude.toDoubleOrNull()
         val lon = longitude.toDoubleOrNull()
         when {
-            name.isBlank() -> scope.launch { snack.showSnackbar("请填写地点名称") }
-            lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0 -> scope.launch { snack.showSnackbar("请输入有效的经纬度") }
+            name.isBlank() -> scope.launch { toast.show("请填写地点名称") }
+            lat == null || lon == null || lat !in -90.0..90.0 || lon !in -180.0..180.0 -> scope.launch { toast.show("请输入有效的经纬度") }
             else -> {
                 places.add(GpsPlace(name = name.trim(), latitude = latitude.trim(), longitude = longitude.trim()))
                 store.saveGpsPlaces(places.toList())
                 addPlace = false
-                scope.launch { snack.showSnackbar("已保存地点：${name.trim()}") }
+                scope.launch { toast.show("已保存地点：${name.trim()}") }
             }
         }
     })
-    if (scanner) QrScanner(onClose = { scanner = false }, onResult = { value -> scanner = false; qrValue = value; page = Page.PENDING })
+    accounts.firstOrNull { it.id == passwordTargetId }?.let { target ->
+        UpdatePasswordDialog(
+            target.email,
+            onDismiss = { passwordTargetId = "" },
+            onSave = { password ->
+                passwordTargetId = ""
+                // 只把新密码和空 token 落到本机，不再顺手全量刷新一遍：
+                // 下一轮轮询自然会用新密码登录，账号多时也不会平白多烧一轮登录额度。
+                updateAccount(target.id, target.copy(password = password, token = ""))
+            },
+        )
+    }
+    if (semesterSheet) SemesterSheet(
+        current = semester,
+        options = semesterOptions,
+        loading = semesterLoading,
+        error = semesterError,
+        onSelect = { choice -> applySemester(choice) },
+        onDismiss = { semesterSheet = false },
+    )
+    if (scanner) QrScanner(
+        onClose = { scanner = false },
+        onResult = { value ->
+            scanner = false
+            // 先把链接落进输入框：自动签到失败时，用户还能在待签到页手动重试。
+            qrValue = value
+            page = Page.PENDING
+            if (autoSignOnScan) {
+                val targets = accounts.filter { it.enabled }.map { it.id }.toSet()
+                if (targets.isEmpty()) scope.launch { toast.show("没有启用的账号，先到「账号」页添加") }
+                else runTask { submitQr(value, targets) }
+            }
+        },
+    )
+    if (settingsOpen) SettingsSheet(
+        themeMode = themeMode,
+        onThemeModeChange = onThemeModeChange,
+        autoSignOnScan = autoSignOnScan,
+        onAutoSignOnScanChange = { autoSignOnScan = it; appSettings.autoSignOnScan = it },
+        onDismiss = { settingsOpen = false },
+    )
 }
 
 private fun resultMessage(history: DirectHistory): String {
     val success = history.results.count { it.success }
     return "${history.title}：$success/${history.results.size} 个账号签到成功"
-}
-
-/** 主题菜单里每个模式对应的图标。 */
-private fun ThemeMode.icon(): ImageVector = when (this) {
-    ThemeMode.SYSTEM -> Icons.Default.Contrast
-    ThemeMode.LIGHT -> Icons.Default.LightMode
-    ThemeMode.DARK -> Icons.Default.DarkMode
 }
 
 /** 考勤的稳定标识，用于在重组与 Activity 重建后仍然定位到同一条考勤。 */

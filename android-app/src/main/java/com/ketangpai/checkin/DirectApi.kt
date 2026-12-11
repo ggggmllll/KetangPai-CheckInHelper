@@ -11,15 +11,14 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.KeyStore
 import java.util.UUID
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentLinkedQueue
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -191,22 +190,44 @@ class LocalAccountStore(context: Context) {
     }
 }
 
+/**
+ * 课堂派接口调用。网络层直接用 HttpURLConnection：
+ * 只需要一个 POST JSON，OkHttp 的拦截器、连接池调优在这里都用不上，
+ * 去掉它可以让 APK 少一个依赖、dex 少几百 KB。
+ * 底层仍复用 JVM 自带的 keep-alive 连接池，轮询时不会每次重新握手。
+ */
 class KetangpaiDirectApi {
-    private val client = OkHttpClient.Builder().connectTimeout(12, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
-    private val json = "application/json; charset=utf-8".toMediaType()
 
     suspend fun post(path: String, token: String = "", body: JSONObject = JSONObject()): JSONObject = withContext(Dispatchers.IO) {
         val payload = JSONObject(body.toString()).put("reqtimestamp", System.currentTimeMillis())
-        val builder = Request.Builder().url(KTP_BASE + path).header("Accept", "application/json, text/plain, */*")
-            .header("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
-            .header("Origin", "https://w.ketangpai.com").header("Referer", "https://w.ketangpai.com/")
-            .header("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile Safari/537.36")
-            .post(payload.toString().toRequestBody(json))
-        if (token.isNotBlank()) builder.header("token", token)
-        client.newCall(builder.build()).execute().use { response ->
-            val text = response.body?.string().orEmpty()
-            if (!response.isSuccessful) throw KtpError("课堂派网络请求失败（HTTP ${response.code}）", response.code)
+        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+        val connection = (URL(KTP_BASE + path).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = 12_000
+            readTimeout = 20_000
+            doOutput = true
+            useCaches = false
+            setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            setRequestProperty("Accept", "application/json, text/plain, */*")
+            setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7")
+            setRequestProperty("Origin", "https://w.ketangpai.com")
+            setRequestProperty("Referer", "https://w.ketangpai.com/")
+            setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Mobile Safari/537.36")
+            if (token.isNotBlank()) setRequestProperty("token", token)
+        }
+        try {
+            connection.outputStream.use { it.write(bytes) }
+            val code = connection.responseCode
+            val stream = if (code in 200..299) connection.inputStream else connection.errorStream
+            val text = stream?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
+            if (code !in 200..299) throw KtpError("课堂派网络请求失败（HTTP $code）", code)
             runCatching { JSONObject(text) }.getOrElse { throw KtpError("课堂派返回数据无法解析") }
+        } catch (error: KtpError) {
+            throw error
+        } catch (error: IOException) {
+            throw KtpError("网络请求失败：${error.message ?: "请检查网络连接"}")
+        } finally {
+            connection.disconnect()
         }
     }
 
@@ -223,17 +244,24 @@ class KetangpaiDirectApi {
         return account.copy(token = token, displayName = name.ifBlank { account.displayName })
     }
 
-    suspend fun courses(token: String): CourseSync {
+    /** 账号可见的学期列表，供「切换学期」选择。 */
+    suspend fun semesterList(token: String): List<CourseSemester> {
         val metadata = data(post("/courseApi/semesterList", token, JSONObject().put("isstudy", "1").put("search", ""))) as? JSONObject
             ?: throw KtpError("课堂派学期列表格式异常")
         val semesters = metadata.optJSONArray("semester") ?: throw KtpError("课堂派未返回学期列表")
-        val selected = selectCourseSemester((0 until semesters.length()).mapNotNull { i ->
+        return (0 until semesters.length()).mapNotNull { i ->
             semesters.optJSONObject(i)?.let { item ->
                 val year = item.optString("semester").takeUnless { it == "null" }.orEmpty()
                 val term = item.optString("term").takeUnless { it == "null" }.orEmpty()
                 if (year.isBlank() || term.isBlank()) null else CourseSemester(year, term, item.optString("termTxt").takeUnless { it == "null" }.orEmpty())
             }
-        }) ?: return CourseSync(emptyList(), "暂无可用学期")
+        }
+    }
+
+    /** 同步指定学期的课程；`preferred` 为空或该学期不存在时按当前日期选择。 */
+    suspend fun courses(token: String, preferred: CourseSemester? = null): CourseSync {
+        val semesters = semesterList(token)
+        val selected = resolveCourseSemester(semesters, preferred) ?: return CourseSync(emptyList(), "暂无可用学期")
         val array = data(post("/CourseApi/semesterCourseList", token, JSONObject().put("isstudy", "1").put("search", "").put("semester", selected.year).put("term", selected.term))) as? JSONArray
             ?: throw KtpError("课堂派课程列表格式异常")
         val courses = (0 until array.length()).mapNotNull { i -> array.optJSONObject(i)?.let { c ->
@@ -261,10 +289,41 @@ class KetangpaiDirectApi {
 }
 
 class DirectRepository(private val api: KetangpaiDirectApi = KetangpaiDirectApi()) {
-    suspend fun addAccount(email: String, password: String): LocalAccount {
+    suspend fun addAccount(email: String, password: String, preferred: CourseSemester? = null): LocalAccount {
         val account = api.login(LocalAccount(email = email.trim(), password = password))
-        val synced = api.courses(account.token)
+        val synced = api.courses(account.token, preferred)
         return account.copy(courses = synced.courses, courseSemester = synced.semesterLabel, courseSyncedAt = System.currentTimeMillis())
+    }
+
+    /** 读取某个可用账号的学期列表，供用户手动选择学期。 */
+    suspend fun semesters(account: LocalAccount): Pair<LocalAccount, List<CourseSemester>> =
+        withLogin(account) { api.semesterList(it) }
+
+    /**
+     * 按选定的学期重新同步课程。每门课原有的启用状态按课程 id 保留；
+     * 不在该学期的课程随账号里的课程列表一起被替换掉。
+     */
+    suspend fun resyncCourses(source: List<LocalAccount>, preferred: CourseSemester?): Pair<List<LocalAccount>, List<String>> = coroutineScope {
+        val limiter = Semaphore(3)
+        val errors = ConcurrentLinkedQueue<String>()
+        val updated = source.map { original -> async(Dispatchers.IO) {
+            if (!original.enabled) return@async original
+            limiter.withPermit {
+                try {
+                    val (account, synced) = withLogin(original) { api.courses(it, preferred) }
+                    val enabled = account.courses.associate { it.id to it.enabled }
+                    account.copy(
+                        courses = synced.courses.map { it.copy(enabled = enabled[it.id] ?: true) },
+                        courseSemester = synced.semesterLabel,
+                        courseSyncedAt = System.currentTimeMillis(),
+                    )
+                } catch (e: Exception) {
+                    errors.add("${original.email}：${e.message ?: "同步失败"}")
+                    original
+                }
+            }
+        } }.awaitAll()
+        updated to errors.toList()
     }
 
     private suspend fun <T> withLogin(account: LocalAccount, action: suspend (String) -> T): Pair<LocalAccount, T> {
@@ -275,7 +334,7 @@ class DirectRepository(private val api: KetangpaiDirectApi = KetangpaiDirectApi(
         }
     }
 
-    suspend fun poll(source: List<LocalAccount>, syncCourses: Boolean = false): PollSnapshot = coroutineScope {
+    suspend fun poll(source: List<LocalAccount>, preferred: CourseSemester? = null, syncCourses: Boolean = false): PollSnapshot = coroutineScope {
         val limiter = Semaphore(3)
         val results = source.map { original -> async(Dispatchers.IO) {
             if (!original.enabled) return@async Triple(original, emptyList<Attendance>(), emptyList<String>())
@@ -283,11 +342,12 @@ class DirectRepository(private val api: KetangpaiDirectApi = KetangpaiDirectApi(
                 var account = original; val pending = mutableListOf<Attendance>(); val errors = mutableListOf<String>()
                 try {
                     // 课程列表只在首次使用或超过同步周期后重新拉取。跨学期时会被这里的
-                    // 时间判断自然带到新学期，不必靠每轮全量同步去撞。
+                    // 时间判断自然带到新学期，不必靠每轮全量同步去撞；用户手选学期后，
+                    // 后续的自动重新同步也固定跟着手选的学期走。
                     val coursesStale = account.courseSyncedAt == 0L ||
                         System.currentTimeMillis() - account.courseSyncedAt > COURSE_SYNC_INTERVAL_MS
                     if (syncCourses || coursesStale) {
-                        val renewed = withLogin(account) { api.courses(it) }; account = renewed.first
+                        val renewed = withLogin(account) { api.courses(it, preferred) }; account = renewed.first
                         val enabled = account.courses.associate { it.id to it.enabled }
                         account = account.copy(
                             courses = renewed.second.courses.map { it.copy(enabled = enabled[it.id] ?: true) },
