@@ -33,34 +33,8 @@ jobs:
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Detect signing secrets
-        id: signing
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::未配置 KEYSTORE_BASE64，本次只产出未签名 APK，不会发布 Release"
-          fi
-
-      - name: Restore signing keystore
-        if: steps.signing.outputs.signed == 'true'
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
-          {
-            echo "storeFile=$RUNNER_TEMP/release.jks"
-            echo "storePassword=$KEYSTORE_PASSWORD"
-            echo "keyAlias=$KEY_ALIAS"
-            echo "keyPassword=$KEY_PASSWORD"
-          } > keystore.properties
-
+      # 签名密钥与 keystore.properties 已随仓库公开，直接用同一份密钥签名，
+      # 保证官方发布与社区/CI 构建签名完全一致（SHA-1 1cdd9d17…）。
       - name: Build release
         run: ./gradlew :android-app:assembleRelease --no-daemon
 
@@ -68,13 +42,8 @@ jobs:
         run: |
           mkdir -p out
           version="${GITHUB_REF_NAME:-manual}"
-          signed="android-app/build/outputs/apk/release/android-app-release.apk"
-          unsigned="android-app/build/outputs/apk/release/android-app-release-unsigned.apk"
-          if [ -f "$signed" ]; then
-            cp "$signed" "out/KetangPai-CheckIn-${version}.apk"
-          else
-            cp "$unsigned" "out/KetangPai-CheckIn-${version}-unsigned.apk"
-          fi
+          apk="android-app/build/outputs/apk/release/android-app-release.apk"
+          cp "$apk" "out/KetangPai-CheckIn-${version}.apk"
           sha256sum out/*.apk | tee out/SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
@@ -83,7 +52,7 @@ jobs:
           path: out/
 
       - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') && steps.signing.outputs.signed == 'true'
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: out/*.apk

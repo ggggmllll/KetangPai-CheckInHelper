@@ -50,7 +50,7 @@ macOS / Linux 构建：
 
 体积构成：解压后约 28MB 是扫码引擎的 native 库（`libopencv_java4.so` 23MB、`libbarhopper_v3.so` 4.8MB），压缩进 APK 后仍占一半以上；其余 dex、资源、模型合计约 7MB。图标已改用 WebP 自适应图标（1.16MB → 25KB），网络层用 JDK 自带的 `HttpURLConnection` 替代 OkHttp，不再引入额外依赖。
 
-需要签名 Release 时，将根目录的 `keystore.properties.example` 复制为 `keystore.properties`，填写自己的密钥路径、别名和密码后再构建。`storeFile` 建议使用绝对路径，Windows 路径使用正斜杠（例如 `C:/keys/release.jks`）。签名配置、密钥和构建产物均被 Git 忽略，不会提交。
+签名 Release 所需材料（`release.jks` 与 `keystore.properties`）已随仓库公开，本地与 GitHub Actions 均直接用这份密钥构建，因此任何人编译出的 Release 与官方发布签名完全一致（证书 SHA-1 `1cdd9d17…`），可以无缝覆盖安装升级。这也意味着签名私钥不具保密性，请勿依赖它来校验更新来源；如需校验 APK 完整性，请用 Release 页面给出的 SHA-256。
 
 连接手机后安装 Debug 版本（保留已有数据）：
 
@@ -100,19 +100,17 @@ gradlew.bat
 
 ## 自动发布
 
-推送 `v*` 形式的 tag（例如 `v1.1.1`）会触发 `.github/workflows/android-release.yml`：
-在 GitHub 的 Ubuntu 环境装好 JDK 21 与 SDK 36，构建签名 Release APK，计算 SHA-256，
+推送 `v*` 形式的 tag（例如 `v1.4.1`）会触发 `.github/workflows/android-release.yml`：
+在 GitHub 的 Ubuntu 环境装好 JDK 21 与 SDK 36，使用仓库内公开的 `release.jks` 构建签名 Release APK，计算 SHA-256，
 并上传到对应的 Release。手动触发（workflow_dispatch）只产出构建产物，不发布。
 
-需要在仓库 Secrets 中配置四项：`KEYSTORE_BASE64`（`base64 -w0 release.jks` 的结果）、
-`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD`。未配置密钥时会退化为未签名 APK，
-并在日志中给出警告。
+签名材料（`release.jks` + `keystore.properties`）已随仓库公开，无需在仓库 Secrets 中配置，CI 构建出的 APK 与本地签名一致。
 
-> 同一个 `applicationId` 换签名后无法覆盖安装，请长期保管同一份 `.jks`。
+> 同一个 `applicationId` 换签名后无法覆盖安装，请长期保管同一份 `.jks`（本仓库已内置）。
 
 
 ## 许可
 
 保留原项目的 MIT 版权及许可声明，见 [LICENSE](LICENSE)。
 
-扫码采用与 Ketangpai_Batch_Signer 相同的 WeChatQRCode 2.4.0 引擎及模型。相关许可及第三方声明位于 `android-app/src/main/assets/licenses/`，随 APK 一同打包。
+扫码采用与 Ketangpai_Batch_Signer 相同的 WeChatQRCode 2.6.0 引擎及模型。相关许可及第三方声明位于 `android-app/src/main/assets/licenses/`，随 APK 一同打包。

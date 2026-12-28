@@ -9,7 +9,5 @@ captures/
 .idea/
 *.iml
 
-# Signing credentials
-*.jks
-*.keystore
-keystore.properties
+# Signing credentials are intentionally committed so CI and community builds
+# produce APKs with the same signature as official releases. See README.md.

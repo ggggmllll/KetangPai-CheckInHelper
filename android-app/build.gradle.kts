@@ -19,8 +19,8 @@ android {
         applicationId = "com.ketangpai.checkin"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.4.0"
+        versionCode = 9
+        versionName = "1.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // The deployed phone uses arm64. Do not ship emulator/32-bit native
@@ -41,7 +41,7 @@ android {
     signingConfigs {
         create("release") {
             if (signingPropertiesFile.isFile) {
-                storeFile = file(signingProperties.getProperty("storeFile"))
+                storeFile = rootProject.file(signingProperties.getProperty("storeFile"))
                 storePassword = signingProperties.getProperty("storePassword")
                 keyAlias = signingProperties.getProperty("keyAlias")
                 keyPassword = signingProperties.getProperty("keyPassword")
